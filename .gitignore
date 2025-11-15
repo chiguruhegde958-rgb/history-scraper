@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+env/
+venv*/
+*.egg-info/
+
+# Editor
+.vscode/
+.DS_Store
+
+# Environment
+.env
+
+# Databases / outputs
+*.db
+*.sqlite
+history_events.csv
+*.zip
