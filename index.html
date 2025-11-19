@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>History Search — local CSV + embeddings</title>
+
+  <!-- PapaParse for CSV parsing -->
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+
+  <style>
+    :root{
+      --bg-1:#071022;
+      --bg-2:#04101a;
+      --card:#071426;
+      --muted:#9fb0bf;
+      --accent:#08c1d8;
+      --radius:12px;
+      --maxw:1100px;
+      --font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+    }
+    html,body{height:100%; margin:0; font-family:var(--font-sans); background:linear-gradient(180deg,var(--bg-2),var(--bg-1)); color:#eaf6fb;}
+    .container{max-width:var(--maxw); margin:36px auto; padding:28px;}
+    header{display:flex; align-items:flex-start; justify-content:space-between; gap:20px; margin-bottom:22px;}
+    .brand{display:flex; flex-direction:column;}
+    h1{margin:0; font-size:28px; font-weight:700; letter-spacing:-0.2px;}
+    .subtitle{margin-top:8px; color:var(--muted); font-size:15px; max-width:780px;}
+
+    .search-row{display:flex; gap:12px; align-items:center; margin-top:12px;}
+    .search-input{
+      flex:1; background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));
+      border:1px solid rgba(255,255,255,0.04);
+      padding:16px 18px; border-radius:14px; color:inherit; outline:none;
+      font-size:18px; box-shadow: 0 6px 30px rgba(3,6,12,0.45);
+    }
+    .search-btn{
+      background:linear-gradient(180deg,var(--accent),#03a0b2); color:#001; border:none; padding:14px 22px;
+      font-weight:700; border-radius:12px; cursor:pointer; font-size:16px;
+      box-shadow:0 10px 30px rgba(6,182,212,0.12);
+    }
+
+    .results-wrap{margin-top:28px;}
+    .results{display:grid; gap:14px; grid-template-columns:1fr;}
+    @media(min-width:980px){ .results{grid-template-columns: repeat(2, 1fr); } }
+    .card{
+      background:linear-gradient(180deg, rgba(255,255,255,0.018), rgba(255,255,255,0.01));
+      border-radius:12px; padding:18px; border:1px solid rgba(255,255,255,0.03);
+      box-shadow: 0 8px 28px rgba(2,6,12,0.45);
+    }
+    .card .title{display:flex; justify-content:space-between; gap:12px; align-items:baseline;}
+    .card .title h3{margin:0; font-size:18px; font-weight:700;}
+    .card .meta{color:var(--muted); font-size:14px;}
+    .card .summary{margin-top:10px; color:#d7eef7; font-size:15px; line-height:1.5;}
+    mark{ background:rgba(6,182,212,0.10); padding:0 4px; color:var(--accent); border-radius:4px; }
+
+    .empty{padding:36px; text-align:center; color:var(--muted); font-size:16px;}
+
+    .topline{display:flex; justify-content:space-between; align-items:center; gap:16px; margin-top:12px;}
+    .small-meta{color:var(--muted); font-size:13px;}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>History Search</h1>
+        <div class="subtitle">Search your local dataset (<code>history_events.csv</code>) using precomputed embeddings. Enter a query and press Enter or Search.</div>
+
+        <div class="search-row" style="margin-top:14px;">
+          <input id="query" class="search-input" placeholder="Try queries like: 'british rule india', 'treaty signed', 'gandhi'" />
+          <button id="searchBtn" class="search-btn">Search</button>
+        </div>
+
+        <div class="topline">
+          <div class="small-meta" id="status">Loading CSV…</div>
+          <div style="color:var(--muted); font-size:13px;" id="summary-meta"></div>
+        </div>
+      </div>
+
+      <!-- intentionally empty (we removed docs/dim/controls) -->
+      <div style="width:160px; text-align:right;">
+        <!-- reserved -->
+      </div>
+    </header>
+
+    <div class="results-wrap">
+      <div id="results" class="results">
+        <div class="empty">Waiting for CSV to load.</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/*
+  index.html logic:
+  - Loads ./history_events.csv
+  - Parses ai_embedding field (accepts JSON-array string or CSV "1.0,0.2,...")
+  - On search:
+      * try POST /embed { q } -> expects { embedding: [...] }
+      * if success, compute cosine similarity locally and show top 10
+      * otherwise fallback to GET /search?q=... and render server results
+*/
+
+const CSV_PATH = "history_events.csv";
+let docs = [];            // parsed rows
+let dimDetected = null;
+
+function parseEmbeddingField(raw) {
+  if (!raw) return null;
+  raw = raw.trim();
+  // JSON array?
+  if (raw.startsWith("[") && raw.endsWith("]")) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return arr.map(Number);
+    } catch(e){}
+  }
+  // comma-separated numbers
+  if (raw.indexOf(",") !== -1) {
+    return raw.split(",").map(s => Number(s.trim()));
+  }
+  // space-separated?
+  if (raw.indexOf(" ") !== -1) {
+    return raw.split(/\s+/).map(s => Number(s.trim()));
+  }
+  return null;
+}
+
+function loadCSV() {
+  document.getElementById("status").textContent = "Loading CSV…";
+  Papa.parse(CSV_PATH, {
+    header: true,
+    skipEmptyLines: true,
+    download: true,
+    complete: (res) => {
+      if (res.errors && res.errors.length) {
+        console.error("CSV parse errors:", res.errors);
+      }
+      docs = res.data.map((r, i) => {
+        // Normalize fields; assume columns like title, year, raw_summary, ai_embedding
+        const embRaw = r.ai_embedding ?? r.aiEmbedding ?? r.embedding ?? r.ai_abstract_embedding ?? "";
+        const emb = parseEmbeddingField(embRaw);
+        if (emb && !dimDetected) dimDetected = emb.length;
+        return {
+          id: r.id ?? r._id ?? (i+1),
+          title: r.title ?? r.name ?? "",
+          year: r.year ?? r.date ?? "",
+          raw_summary: r.raw_summary ?? r.summary ?? r.ai_abstract ?? r.abstract ?? "",
+          ai_embedding: emb,
+          source: r.source_url ?? ""
+        };
+      });
+      document.getElementById("status").textContent = `CSV loaded — ${docs.length} docs`;
+      document.getElementById("summary-meta").textContent = dimDetected ? `dim ${dimDetected}` : "";
+      if (!docs.length) {
+        document.getElementById("results").innerHTML = `<div class="empty">CSV loaded but no rows found.</div>`;
+      } else {
+        document.getElementById("results").innerHTML = `<div class="empty">Ready. Enter a query and press Search.</div>`;
+      }
+    },
+    error: (err) => {
+      document.getElementById("status").textContent = "CSV load failed";
+      document.getElementById("results").innerHTML = `<div class="empty">Failed to load CSV: ${err}</div>`;
+      console.error(err);
+    }
+  });
+}
+
+// cosine similarity (not distance). Both vectors as arrays of numbers.
+function cosineSimilarity(a, b) {
+  if (!a || !b) return -1;
+  let dot = 0, na = 0, nb = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i=0;i<n;i++){
+    const x = Number(a[i]) || 0;
+    const y = Number(b[i]) || 0;
+    dot += x*y; na += x*x; nb += y*y;
+  }
+  if (na === 0 || nb === 0) return -1;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+// try to get embedding from backend: POST /embed { q } -> { embedding: [...] }
+async function getQueryEmbedding(q) {
+  try {
+    const res = await fetch("/embed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ q })
+    });
+    if (!res.ok) return null;
+    const js = await res.json();
+    if (js && (js.embedding || js.embeddings || js.vector)) {
+      return js.embedding || js.embeddings || js.vector;
+    }
+    return null;
+  } catch(e){
+    return null;
+  }
+}
+
+function renderResults(sorted) {
+  const wrap = document.getElementById("results");
+  wrap.innerHTML = "";
+  if (!sorted || sorted.length === 0) {
+    wrap.innerHTML = `<div class="empty">No results</div>`;
+    return;
+  }
+  sorted.slice(0, 10).forEach(item => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const title = item.title || "Untitled";
+    const year = item.year || "";
+    const score = (item.similarity !== undefined && item.similarity !== null) ? item.similarity.toFixed(4) : "-";
+    card.innerHTML = `
+      <div class="title">
+        <h3>${escapeHtml(title)}</h3>
+        <div class="meta">${escapeHtml(year)}</div>
+      </div>
+      <div class="meta" style="margin-top:6px">similarity: ${score}</div>
+      <div class="summary">${escapeHtml(item.raw_summary || "").slice(0, 900)}${(item.raw_summary||"").length>900?'...':''}</div>
+    `;
+    wrap.appendChild(card);
+  });
+}
+
+// Escape HTML quickly
+// Replace your old escapeHtml with this one
+function escapeHtml(s){
+  // coerce to string first (handles objects/arrays safely)
+  const str = String(s ?? "");
+  return str.replace(/[&<>"']/g, function(m){
+    return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]);
+  });
+}
+
+
+async function doSearch() {
+  const q = document.getElementById("query").value.trim();
+  if (!q) return;
+  document.getElementById("status").textContent = "Searching…";
+
+  // 1) try to get query embedding from backend
+  const qEmb = await getQueryEmbedding(q);
+  if (qEmb && Array.isArray(qEmb) && qEmb.length>0) {
+    // local vector search
+    const scored = docs
+      .map(d => ({ ...d, similarity: cosineSimilarity(qEmb, d.ai_embedding) }))
+      .filter(d => typeof d.similarity === "number" && d.ai_embedding && d.ai_embedding.length>0)
+      .sort((a,b) => b.similarity - a.similarity);
+    renderResults(scored);
+    document.getElementById("status").textContent = `Local vector search — results: ${scored.length}`;
+    return;
+  }
+
+  // 2) fallback to server search API (GET /search?q=...)
+  try {
+    const res = await fetch(`/search?q=${encodeURIComponent(q)}`);
+    const body = await res.json();
+    if (!res.ok) {
+      document.getElementById("status").textContent = `Server search failed (${res.status})`;
+      document.getElementById("results").innerHTML = `<div class="empty">Server error: ${res.status} — ${escapeHtml(JSON.stringify(body))}</div>`;
+      return;
+    }
+    // Expect body.results array
+    const results = body.results ?? body.data ?? [];
+    // If server returns distance/score, map to similarity for consistent display
+    const mapped = (results || []).map(r => {
+      // convert possible distance to similarity via 1/(1+dist) heuristic
+      const dist = r.score_distance ?? r.distance ?? r.dist ?? r.score ?? null;
+      const sim = (typeof dist === "number") ? 1/(1 + Math.abs(dist)) : r.similarity ?? null;
+      return { title: r.title, year: r.year, raw_summary: r.raw_summary ?? r.summary, similarity: sim ?? 0 };
+    });
+    renderResults(mapped);
+    document.getElementById("status").textContent = `Server search — results: ${mapped.length}`;
+  } catch(e) {
+    document.getElementById("status").textContent = "Search failed (network)";
+    document.getElementById("results").innerHTML = `<div class="empty">Search failed: ${escapeHtml(String(e))}</div>`;
+  }
+}
+
+// wire UI
+document.getElementById("searchBtn").addEventListener("click", doSearch);
+document.getElementById("query").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+
+// start
+loadCSV();
+</script>
+</body>
+</html>

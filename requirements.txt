@@ -1,4 +1,9 @@
-requests
-beautifulsoup4
 pandas
+pymongo
+python-dotenv
+flask
+requests
+numpy
 tqdm
+openai
+

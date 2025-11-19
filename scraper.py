@@ -23,7 +23,7 @@ from tqdm import tqdm
 
 # ---------------- CONFIG ----------------
 # Years to scrape. Increase range to reach >=100 rows; this range should produce many events.
-YEARS = list(range(1800, 1811))
+YEARS = list(range(1800, 1900))
 OUTPUT_CSV = "history_events.csv"
 USER_AGENT = "InternshipScraper/1.0 (contact: your-email@example.com)"
 RATE_LIMIT_SECONDS = 0.6   # polite delay between API requests
